@@ -30,6 +30,7 @@
 #define MCP_MAX_KEY_REPEAT 50
 #define MCP_MAX_TYPE_TEXT 2000U
 #define MCP_DRAG_STEPS 12
+#define MCP_RELEASE_ATTEMPTS 10
 /* A multiple of 3, so every chunk but the last has no padding. */
 #define MCP_BASE64_INPUT_BYTES 3072U
 
@@ -324,6 +325,23 @@ static bool pointer(tool_run_t *run, int x, int y)
     return abs_mouse(run, x, y, 0);
 }
 
+/* A full input queue refuses a report for a moment. A button that stays
+ * down at the host changes each later click into a drag. */
+static void release_buttons(int x, int y)
+{
+    const jetkvm_hidrpc_event_t release = {
+        .type = JETKVM_HIDRPC_EVENT_ABS_MOUSE_REPORT,
+        .data.abs_mouse = { .x = x, .y = y },
+    };
+    for (int attempt = 0; attempt < MCP_RELEASE_ATTEMPTS; ++attempt) {
+        if (jetkvm_hid_input_submit_local_event(&release) ==
+            JETKVM_HID_INPUT_SUBMIT_ACCEPTED) {
+            return;
+        }
+        api_delay_ms(20);
+    }
+}
+
 static bool tool_click(tool_run_t *run)
 {
     static const char *const names[] = { "left", "right", "middle" };
@@ -374,7 +392,11 @@ static bool tool_click(tool_run_t *run)
         if (pressed) {
             api_delay_ms(40);
         }
-        if (!abs_mouse(run, at.at.hid_x, at.at.hid_y, 0) || !pressed) {
+        if (!pressed) {
+            return false;
+        }
+        if (!abs_mouse(run, at.at.hid_x, at.at.hid_y, 0)) {
+            release_buttons(at.at.hid_x, at.at.hid_y);
             return false;
         }
     }
@@ -424,24 +446,26 @@ static bool tool_drag(tool_run_t *run)
         if (!input_allowed(run)) {
             /* The reason of the refusal stays in the result. */
             if (i > 0) {
-                const jetkvm_hidrpc_event_t release = {
-                    .type = JETKVM_HIDRPC_EVENT_ABS_MOUSE_REPORT,
-                    .data.abs_mouse = { .x = x, .y = y },
-                };
-                (void)jetkvm_hid_input_submit_local_event(&release);
+                release_buttons(x, y);
             }
             return false;
         }
-        x = from.at.hid_x +
+        const int next_x = from.at.hid_x +
             (to.at.hid_x - from.at.hid_x) * i / MCP_DRAG_STEPS;
-        y = from.at.hid_y +
+        const int next_y = from.at.hid_y +
             (to.at.hid_y - from.at.hid_y) * i / MCP_DRAG_STEPS;
-        if (!abs_mouse(run, x, y, 1)) {
+        if (!abs_mouse(run, next_x, next_y, 1)) {
+            if (i > 0) {
+                release_buttons(x, y);
+            }
             return false;
         }
+        x = next_x;
+        y = next_y;
         api_delay_ms(20);
     }
     if (!abs_mouse(run, to.at.hid_x, to.at.hid_y, 0)) {
+        release_buttons(to.at.hid_x, to.at.hid_y);
         return false;
     }
     snprintf(action, sizeof(action), "Dragged to %d, %d", to.at.screen_x,

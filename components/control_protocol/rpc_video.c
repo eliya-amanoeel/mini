@@ -405,11 +405,16 @@ bool rpc_set_video_stream_paused(const jetkvm_control_context_t *context,
 {
     const cJSON *paused = cJSON_IsObject(params) ?
         cJSON_GetObjectItemCaseSensitive(params, "paused") : NULL;
-    if (!cJSON_IsBool(paused) || params->child != paused || paused->next) {
+    /* hiddenTab tells JetKVM why the web UI pauses. Here the capture runs in
+     * either case, so the value is not used. */
+    const cJSON *hidden_tab = paused ? paused->next : NULL;
+    if (!cJSON_IsBool(paused) || params->child != paused ||
+        (hidden_tab && (!cJSON_IsBool(hidden_tab) || hidden_tab->next ||
+                        strcmp(hidden_tab->string, "hiddenTab") != 0))) {
         dispatch->error_code = -32602;
         dispatch->error_message = "Invalid params";
         dispatch->error_data =
-            "paused must be the only parameter and must be boolean";
+            "paused must be boolean; hiddenTab, a boolean, is optional";
         return true;
     }
     if (!context->set_video_stream_paused ||

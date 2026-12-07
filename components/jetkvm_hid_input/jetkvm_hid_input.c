@@ -280,6 +280,12 @@ typedef struct {
     uint8_t macro_run;
     uint8_t mailbox_run;
     uint32_t mailbox_paste;
+    uint32_t mailbox_sequence;
+    /* The last macro of an API token: its action sequence, its state and
+     * the request to stop it alone. */
+    uint32_t token_run;
+    jetkvm_hid_input_token_macro_state_t token_state;
+    bool token_stop;
     jetkvm_hid_input_macro_event_t macro_events[JETKVM_HID_INPUT_MACRO_EVENT_COUNT];
     uint32_t macro_event_sequence;
     paste_state_t paste;
@@ -394,6 +400,16 @@ static uint8_t *release_paste_locked(uint32_t sequence)
     return buffer;
 }
 
+static void end_token_macro_locked(uint32_t action_sequence, bool completed)
+{
+    if (s_ctx.token_run == action_sequence &&
+        s_ctx.token_state == JETKVM_HID_INPUT_TOKEN_MACRO_RUNNING) {
+        s_ctx.token_state = completed ?
+            JETKVM_HID_INPUT_TOKEN_MACRO_COMPLETED :
+            JETKVM_HID_INPUT_TOKEN_MACRO_STOPPED;
+    }
+}
+
 static void end_macro_run(const macro_command_t *macro)
 {
     portENTER_CRITICAL(&s_state_lock);
@@ -434,6 +450,14 @@ static uint32_t macro_cancel_sequence(void)
     sequence = s_ctx.macro_cancel_sequence;
     portEXIT_CRITICAL(&s_state_lock);
     return sequence;
+}
+
+static bool token_stop_requested(uint32_t action_sequence)
+{
+    portENTER_CRITICAL(&s_state_lock);
+    bool stop = s_ctx.token_stop && s_ctx.token_run == action_sequence;
+    portEXIT_CRITICAL(&s_state_lock);
+    return stop;
 }
 
 static void record_usb_result(esp_err_t error)
@@ -854,7 +878,8 @@ static bool retry_is_live(const input_command_t *command,
                           retry_liveness_t liveness)
 {
     if (liveness != RETRY_ALWAYS && command->macro_action_sequence != 0U &&
-        macro_cancel_sequence() > command->macro_action_sequence) {
+        (macro_cancel_sequence() > command->macro_action_sequence ||
+         token_stop_requested(command->macro_action_sequence))) {
         return false;
     }
     if (liveness != RETRY_ALWAYS && command->type_action_sequence != 0U) {
@@ -925,6 +950,8 @@ static void finish_macro(macro_runtime_t *runtime, bool completed,
     if (replaced) {
         s_ctx.stats.macro_replaced++;
     }
+    end_token_macro_locked(runtime->command.action_sequence,
+                           completed && !failed);
     portEXIT_CRITICAL(&s_state_lock);
     runtime->active = false;
     publish_macro_state(NULL);
@@ -1131,7 +1158,8 @@ static bool process_macro_due(macro_runtime_t *runtime,
         return false;
     }
     if (!macro_is_live(&runtime->command) ||
-        macro_cancel_sequence() > runtime->command.action_sequence) {
+        macro_cancel_sequence() > runtime->command.action_sequence ||
+        token_stop_requested(runtime->command.action_sequence)) {
         return cancel_active_macro(runtime, false, releases, keepalive);
     }
     if (runtime->paste_waiting && !close_idle_paste(runtime)) {
@@ -1276,6 +1304,7 @@ static void drop_unstarted_macro(const macro_command_t *macro, bool failed)
     } else {
         s_ctx.stats.macro_cancelled++;
     }
+    end_token_macro_locked(macro->action_sequence, false);
     portEXIT_CRITICAL(&s_state_lock);
     end_macro_run(macro);
 }
@@ -1307,6 +1336,7 @@ static bool accept_incoming_macro(macro_runtime_t *runtime,
                                   jetkvm_hid_keepalive_policy_state_t *keepalive)
 {
     if (s_incoming_macro.action_sequence <= macro_cancel_sequence() ||
+        token_stop_requested(s_incoming_macro.action_sequence) ||
         !macro_is_live(&s_incoming_macro)) {
         drop_unstarted_macro(&s_incoming_macro, false);
         return false;
@@ -1644,6 +1674,7 @@ static void bridge_worker(void *ctx)
         int64_t now_us = esp_timer_get_time();
         if (macro.active &&
             (macro_cancel_sequence() > macro.command.action_sequence ||
+             token_stop_requested(macro.command.action_sequence) ||
              !macro_is_live(&macro.command))) {
             if (cancel_active_macro(&macro, false, releases, &keepalive)) {
                 release_pending = true;
@@ -2102,6 +2133,10 @@ esp_err_t jetkvm_hid_input_init(void)
     s_ctx.macro_action_sequence = 0U;
     s_ctx.macro_cancel_sequence = 0U;
     s_ctx.type_cancel_sequence = 0U;
+    s_ctx.mailbox_sequence = 0U;
+    s_ctx.token_run = 0U;
+    s_ctx.token_state = JETKVM_HID_INPUT_TOKEN_MACRO_STOPPED;
+    s_ctx.token_stop = false;
     s_ctx.macro_active = false;
     s_ctx.macro_starting = false;
     s_ctx.macro_run = 0U;
@@ -2474,11 +2509,13 @@ static BaseType_t post_macro(QueueHandle_t queue, const macro_command_t *macro,
     portENTER_CRITICAL(&s_state_lock);
     if (*replaced_pending) {
         push_macro_event_locked(false, s_ctx.mailbox_run);
+        end_token_macro_locked(s_ctx.mailbox_sequence, false);
         if (s_ctx.mailbox_paste != 0U) {
             released = release_paste_locked(s_ctx.mailbox_paste);
         }
     }
     s_ctx.mailbox_run = macro->run;
+    s_ctx.mailbox_sequence = macro->action_sequence;
     s_ctx.mailbox_paste = macro->paste ? macro->action_sequence : 0U;
     portEXIT_CRITICAL(&s_state_lock);
     paste_free(released);
@@ -3007,9 +3044,104 @@ esp_err_t jetkvm_hid_input_submit_local_mouse_move(int8_t dx, int8_t dy)
     return ESP_OK;
 }
 
-jetkvm_hid_input_submit_result_t jetkvm_hid_input_submit_local_macro(
+jetkvm_hid_input_submit_result_t jetkvm_hid_input_submit_local_event(
+    const jetkvm_hidrpc_event_t *event)
+{
+    input_command_t command = {
+        .local = true,
+        .received_at_us = esp_timer_get_time(),
+    };
+    if (event == NULL || event->type == JETKVM_HIDRPC_EVENT_KEYPRESS_KEEPALIVE_REPORT ||
+        !copy_event_to_command(event, &command)) {
+        portENTER_CRITICAL(&s_state_lock);
+        s_ctx.stats.invalid_events++;
+        portEXIT_CRITICAL(&s_state_lock);
+        return JETKVM_HID_INPUT_SUBMIT_INVALID_ARGUMENT;
+    }
+    const bool cancels_macro = command.type == COMMAND_KEYBOARD ||
+                               command.type == COMMAND_KEYPRESS;
+    portENTER_CRITICAL(&s_state_lock);
+    s_ctx.stats.submitted++;
+    if (!s_ctx.initialized || s_ctx.stopping || !s_ctx.usb_available ||
+        s_ctx.worker_paused) {
+        portEXIT_CRITICAL(&s_state_lock);
+        return JETKVM_HID_INPUT_SUBMIT_NOT_READY;
+    }
+    command.epoch = s_ctx.active_epoch;
+    if (cancels_macro) {
+        s_ctx.macro_cancel_sequence = next_macro_action_sequence_locked();
+    }
+    QueueHandle_t queue = s_ctx.queue;
+    portEXIT_CRITICAL(&s_state_lock);
+
+    if (xQueueSendToBack(queue, &command, 0) != pdTRUE) {
+        portENTER_CRITICAL(&s_state_lock);
+        s_ctx.stats.queue_full_dropped++;
+        portEXIT_CRITICAL(&s_state_lock);
+        return JETKVM_HID_INPUT_SUBMIT_QUEUE_FULL;
+    }
+    UBaseType_t depth = uxQueueMessagesWaiting(queue);
+    portENTER_CRITICAL(&s_state_lock);
+    s_ctx.stats.enqueued++;
+    if (depth > s_ctx.stats.queue_high_watermark) {
+        s_ctx.stats.queue_high_watermark = depth;
+    }
+    portEXIT_CRITICAL(&s_state_lock);
+    notify_worker();
+    return JETKVM_HID_INPUT_SUBMIT_ACCEPTED;
+}
+
+bool jetkvm_hid_input_macro_busy(void)
+{
+    portENTER_CRITICAL(&s_state_lock);
+    bool ready = s_ctx.initialized && !s_ctx.stopping &&
+                 s_ctx.macro_mutex != NULL;
+    QueueHandle_t queue = s_ctx.macro_queue;
+    portEXIT_CRITICAL(&s_state_lock);
+    if (!ready) {
+        return false;
+    }
+    /* The worker moves a macro from the mailbox to "starting" under this
+     * mutex, so the macro is in one of the two places here. */
+    xSemaphoreTake(s_ctx.macro_mutex, portMAX_DELAY);
+    bool busy = uxQueueMessagesWaiting(queue) != 0U;
+    portENTER_CRITICAL(&s_state_lock);
+    busy = busy || s_ctx.macro_active || s_ctx.macro_starting;
+    portEXIT_CRITICAL(&s_state_lock);
+    xSemaphoreGive(s_ctx.macro_mutex);
+    return busy;
+}
+
+jetkvm_hid_input_token_macro_state_t jetkvm_hid_input_token_macro_state(
+    uint32_t run)
+{
+    portENTER_CRITICAL(&s_state_lock);
+    jetkvm_hid_input_token_macro_state_t state =
+        run != 0U && s_ctx.token_run == run ?
+            s_ctx.token_state : JETKVM_HID_INPUT_TOKEN_MACRO_STOPPED;
+    portEXIT_CRITICAL(&s_state_lock);
+    return state;
+}
+
+void jetkvm_hid_input_cancel_token_macro(uint32_t run)
+{
+    portENTER_CRITICAL(&s_state_lock);
+    bool cancel = run != 0U && s_ctx.initialized && !s_ctx.stopping &&
+                  s_ctx.token_run == run &&
+                  s_ctx.token_state == JETKVM_HID_INPUT_TOKEN_MACRO_RUNNING;
+    if (cancel) {
+        s_ctx.token_stop = true;
+        s_ctx.stats.macro_cancel_requests++;
+    }
+    portEXIT_CRITICAL(&s_state_lock);
+    if (cancel) {
+        notify_worker();
+    }
+}
+
+static jetkvm_hid_input_submit_result_t submit_local_macro(
     const jetkvm_hidrpc_macro_step_t *steps, uint32_t step_count,
-    bool replace)
+    bool replace, uint32_t *run)
 {
     if (steps == NULL || step_count == 0U ||
         step_count > JETKVM_HIDRPC_MACRO_MAX_STEPS) {
@@ -3059,12 +3191,19 @@ jetkvm_hid_input_submit_result_t jetkvm_hid_input_submit_local_macro(
     }
     macro.epoch = s_ctx.active_epoch;
     macro.action_sequence = next_macro_action_sequence_locked();
+    if (run != NULL) {
+        *run = macro.action_sequence;
+        s_ctx.token_run = macro.action_sequence;
+        s_ctx.token_state = JETKVM_HID_INPUT_TOKEN_MACRO_RUNNING;
+        s_ctx.token_stop = false;
+    }
     portEXIT_CRITICAL(&s_state_lock);
     BaseType_t queued = post_macro(queue, &macro, &replaced_pending);
     xSemaphoreGive(s_ctx.macro_mutex);
     if (queued != pdPASS) {
         portENTER_CRITICAL(&s_state_lock);
         s_ctx.stats.macro_rejected++;
+        end_token_macro_locked(macro.action_sequence, false);
         portEXIT_CRITICAL(&s_state_lock);
         return JETKVM_HID_INPUT_SUBMIT_QUEUE_FULL;
     }
@@ -3079,6 +3218,24 @@ jetkvm_hid_input_submit_result_t jetkvm_hid_input_submit_local_macro(
     portEXIT_CRITICAL(&s_state_lock);
     notify_worker();
     return JETKVM_HID_INPUT_SUBMIT_ACCEPTED;
+}
+
+jetkvm_hid_input_submit_result_t jetkvm_hid_input_submit_local_macro(
+    const jetkvm_hidrpc_macro_step_t *steps, uint32_t step_count,
+    bool replace)
+{
+    return submit_local_macro(steps, step_count, replace, NULL);
+}
+
+jetkvm_hid_input_submit_result_t jetkvm_hid_input_submit_token_macro(
+    const jetkvm_hidrpc_macro_step_t *steps, uint32_t step_count,
+    uint32_t *run)
+{
+    if (run == NULL) {
+        return JETKVM_HID_INPUT_SUBMIT_INVALID_ARGUMENT;
+    }
+    *run = 0U;
+    return submit_local_macro(steps, step_count, false, run);
 }
 
 size_t jetkvm_hid_input_read_macro_events(

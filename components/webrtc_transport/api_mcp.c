@@ -284,14 +284,19 @@ static bool input_allowed(tool_run_t *run)
     return fail(run, "%s", error.message);
 }
 
+static bool send_failed(tool_run_t *run)
+{
+    return fail(run, "the JetKVM could not send the input: its USB "
+                     "connection to the computer is not ready");
+}
+
 static bool send_event(tool_run_t *run, const jetkvm_hidrpc_event_t *event)
 {
     if (jetkvm_hid_input_submit_local_event(event) ==
         JETKVM_HID_INPUT_SUBMIT_ACCEPTED) {
         return true;
     }
-    return fail(run, "the JetKVM could not send the input: its USB "
-                     "connection to the computer is not ready");
+    return send_failed(run);
 }
 
 static bool abs_mouse(tool_run_t *run, int x, int y, uint8_t buttons)
@@ -327,19 +332,22 @@ static bool pointer(tool_run_t *run, int x, int y)
 
 /* A full input queue refuses a report for a moment. A button that stays
  * down at the host changes each later click into a drag. */
-static void release_buttons(int x, int y)
+static bool release_buttons(int x, int y, int attempts)
 {
     const jetkvm_hidrpc_event_t release = {
         .type = JETKVM_HIDRPC_EVENT_ABS_MOUSE_REPORT,
         .data.abs_mouse = { .x = x, .y = y },
     };
-    for (int attempt = 0; attempt < MCP_RELEASE_ATTEMPTS; ++attempt) {
+    for (int attempt = 0; attempt < attempts; ++attempt) {
+        if (attempt > 0) {
+            api_delay_ms(20);
+        }
         if (jetkvm_hid_input_submit_local_event(&release) ==
             JETKVM_HID_INPUT_SUBMIT_ACCEPTED) {
-            return;
+            return true;
         }
-        api_delay_ms(20);
     }
+    return false;
 }
 
 static bool tool_click(tool_run_t *run)
@@ -388,16 +396,13 @@ static bool tool_click(tool_run_t *run)
         if (!input_allowed(run)) {
             return false;
         }
-        bool pressed = abs_mouse(run, at.at.hid_x, at.at.hid_y, masks[button]);
-        if (pressed) {
-            api_delay_ms(40);
-        }
-        if (!pressed) {
+        if (!abs_mouse(run, at.at.hid_x, at.at.hid_y, masks[button])) {
             return false;
         }
-        if (!abs_mouse(run, at.at.hid_x, at.at.hid_y, 0)) {
-            release_buttons(at.at.hid_x, at.at.hid_y);
-            return false;
+        api_delay_ms(40);
+        if (!release_buttons(at.at.hid_x, at.at.hid_y,
+                             MCP_RELEASE_ATTEMPTS)) {
+            return send_failed(run);
         }
     }
     return after_action(run, "Clicked the %s button %d time(s) at %d,%d.",
@@ -444,9 +449,10 @@ static bool tool_drag(tool_run_t *run)
     int y = from.at.hid_y;
     for (int i = 0; i <= MCP_DRAG_STEPS; ++i) {
         if (!input_allowed(run)) {
-            /* The reason of the refusal stays in the result. */
+            /* The reason of the refusal stays in the result. One attempt:
+             * the person can hold a button a moment later. */
             if (i > 0) {
-                release_buttons(x, y);
+                (void)release_buttons(x, y, 1);
             }
             return false;
         }
@@ -456,7 +462,7 @@ static bool tool_drag(tool_run_t *run)
             (to.at.hid_y - from.at.hid_y) * i / MCP_DRAG_STEPS;
         if (!abs_mouse(run, next_x, next_y, 1)) {
             if (i > 0) {
-                release_buttons(x, y);
+                (void)release_buttons(x, y, MCP_RELEASE_ATTEMPTS);
             }
             return false;
         }
@@ -464,9 +470,8 @@ static bool tool_drag(tool_run_t *run)
         y = next_y;
         api_delay_ms(20);
     }
-    if (!abs_mouse(run, to.at.hid_x, to.at.hid_y, 0)) {
-        release_buttons(to.at.hid_x, to.at.hid_y);
-        return false;
+    if (!release_buttons(to.at.hid_x, to.at.hid_y, MCP_RELEASE_ATTEMPTS)) {
+        return send_failed(run);
     }
     snprintf(action, sizeof(action), "Dragged to %d, %d", to.at.screen_x,
              to.at.screen_y);

@@ -782,6 +782,7 @@ export default function WebRTCVideo({
         ? relMouseMoveHandler
         : (e: PointerEvent | MouseEvent) => {
             if ("pointerType" in e && e.pointerType === "touch") return;
+            if (document.pointerLockElement) return;
             absMouseMoveHandler(e);
           };
 
